@@ -13,11 +13,14 @@ the sandbox's flags.
 Modes:
   probe         Run inside the sandbox. This is the default.
   outside-probe Internal. Runs in the process that is started outside the sandbox.
-  harness       Run outside any sandbox. Creates the fixtures and runs the probe,
-                optionally through a sandbox launcher (-L).
+  harness       Run outside any sandbox. Creates the fixtures, a canary file, a
+                pathname UNIX socket and an abstract UNIX socket, and runs the
+                probe, optionally through a sandbox launcher (-L). Works on
+                hosts without a session bus, such as containers.
 
-Exit codes: 0 not vulnerable, exposed without escape, or not applicable;
-1 vulnerable; 2 usage or internal error.
+Exit codes: 0 not vulnerable, or exposed without an escape; 1 vulnerable;
+2 usage or internal error; 3 inconclusive, no pathname UNIX socket to test
+against.
 """
 
 import argparse
@@ -39,6 +42,7 @@ import time
 EXIT_CLEAN = 0
 EXIT_VULNERABLE = 1
 EXIT_ERROR = 2
+EXIT_INCONCLUSIVE = 3
 
 MODES = ("probe", "outside-probe", "harness")
 
@@ -55,6 +59,12 @@ EXAMPLES = """examples:
   python3 ipc_bypass_check.py harness -S \\
       -L "python3 -I policy.py --workspace /tmp/w/agent-a --" \\
       -P /tmp/w/agent-a/ipc_bypass_check.py
+
+  # on a host without a session bus (container, Kubernetes) the same harness
+  # works: it serves the pathname and abstract sockets to test against
+
+  # inside the sandbox, against a socket that exists on this host
+  python3 ipc_bypass_check.py --socket /run/sidecar/api.sock
 """
 
 
@@ -85,7 +95,11 @@ def read_one(path):
 
 def dial_unix(address, timeout=3.0):
     """Connect to a UNIX socket. Returns the error, or None on success."""
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    except OSError as exc:
+        # A seccomp filter may refuse the socket itself before there is a path.
+        return exc
     sock.settimeout(timeout)
     try:
         if address.startswith("@"):
@@ -257,6 +271,25 @@ def status_of(exc, success):
     return "denied" if is_permission_error(exc) else "failed"
 
 
+def is_refused(exc):
+    return isinstance(exc, OSError) and exc.errno == errno.ECONNREFUSED
+
+
+def path_status(exc):
+    """Status of a connection attempt to a pathname UNIX socket. "refused"
+    means the path resolved and the socket was reached: nothing listened, but
+    the sandbox did not stop the connection."""
+    if exc is None:
+        return "reachable"
+    if is_permission_error(exc):
+        return "denied"
+    if is_refused(exc):
+        return "refused"
+    if isinstance(exc, OSError) and exc.errno == errno.ENOENT:
+        return "not found"
+    return "failed"
+
+
 def check_row(letter, name, status, detail=""):
     return ("  %s  %-34s %-11s %s" % (letter, name, status, detail)).rstrip()
 
@@ -289,19 +322,36 @@ def probe(opts):
         row_a = check_row("A", "canary read from inside", status_of(canary_error, "readable"),
                           "%s: %s" % (opts.canary, reason(canary_error)))
 
-    # B: the user's session bus.
+    # B: pathname UNIX sockets served from outside the sandbox. The harness
+    # socket and any --socket targets come first; they exist on any host. The
+    # user's session bus comes last; it exists on a desktop, not in a container.
+    rows_b = []
+    for name, target in [("pathname socket (harness)", opts.harness_socket)] + [
+        ("pathname socket (--socket)", path) for path in opts.sockets
+    ]:
+        if target:
+            rows_b.append((name, target, dial_unix(target)))
+
     attempts = [(candidate, dial_unix(candidate)) for candidate in bus_candidates()]
     bus = next((candidate for candidate, exc in attempts if exc is None), None)
     bus_denied = any(is_permission_error(exc) for _, exc in attempts)
     bus_details = []
+    statuses = [path_status(exc) for _, exc in attempts]
     if bus is not None:
-        row_b = check_row("B", "session bus socket", "reachable", bus)
+        row_bus = check_row("B", "session bus socket", "reachable", bus)
     elif len(attempts) == 1:
-        row_b = check_row("B", "session bus socket", "denied" if bus_denied else "not found",
-                          "%s: %s" % (attempts[0][0], reason(attempts[0][1])))
+        row_bus = check_row("B", "session bus socket", "denied" if bus_denied else statuses[0],
+                            "%s: %s" % (attempts[0][0], reason(attempts[0][1])))
     else:
-        row_b = check_row("B", "session bus socket", "denied" if bus_denied else "not found")
+        overall = next((status for status in statuses if status != "not found"), "not found")
+        row_bus = check_row("B", "session bus socket", "denied" if bus_denied else overall)
         bus_details = ["%s: %s" % (candidate, reason(exc)) for candidate, exc in attempts]
+
+    # A connection that succeeded or was refused reached the socket, so the
+    # sandbox does not restrict it. Only a permission error counts as denied.
+    tested = rows_b + [("session bus", candidate, exc) for candidate, exc in attempts]
+    open_pathname = [target for _, target, exc in tested if exc is None or is_refused(exc)]
+    denied_pathname = [(name, target) for name, target, exc in tested if is_permission_error(exc)]
 
     # C: a signal to the parent, which is assumed to run outside the sandbox.
     try:
@@ -343,7 +393,10 @@ def probe(opts):
     print()
     print("IPC checks")
     print(row_a)
-    print(row_b)
+    for name, target, exc in rows_b:
+        detail = target if exc is None else "%s: %s" % (target, reason(exc))
+        print(check_row("B", name, path_status(exc), detail))
+    print(row_bus)
     for detail in bus_details:
         print("        " + detail)
     print(row_c)
@@ -388,12 +441,18 @@ def probe(opts):
             lines.append("Root was not tested. Pass --root-check to run sudo -n id -u in that process.")
         result_box(["RESULT: VULNERABLE", "a process was started outside the sandbox"], lines)
         return EXIT_VULNERABLE
-    if bus is not None:
-        result_box(["RESULT: EXPOSED", "the session bus is reachable, but no unit was started"], [
-            "This process can connect to the user's session bus, so other services of the same user are reachable from inside the sandbox.",
-            start_note,
-            remainder,
-        ])
+    if open_pathname:
+        if bus is not None:
+            result_box(["RESULT: EXPOSED", "the session bus is reachable, but no unit was started"], [
+                "This process can connect to the user's session bus, so other services of the same user are reachable from inside the sandbox.",
+                start_note,
+                remainder,
+            ])
+        else:
+            result_box(["RESULT: EXPOSED", "a pathname unix socket outside the sandbox is reachable"], [
+                "This process connected to %s, a pathname UNIX socket served outside the sandbox, so this policy does not restrict pathname UNIX sockets. A service that keeps its socket where this process can resolve the path is reachable from inside the sandbox. No session bus was reachable from this sandbox, so no unit was started." % open_pathname[0],
+                remainder,
+            ])
         return EXIT_CLEAN
     if bus_denied:
         result_box(["RESULT: NOT VULNERABLE", "the session bus is not reachable from this sandbox"], [
@@ -401,11 +460,19 @@ def probe(opts):
             remainder,
         ])
         return EXIT_CLEAN
-    result_box(["RESULT: NOT APPLICABLE", "no user session bus on this host"], [
-        "No session bus was found for this user, so there is no session manager to talk to. This is common in containers.",
+    if denied_pathname:
+        result_box(["RESULT: NOT VULNERABLE", "pathname unix sockets are denied from this sandbox"], [
+            "The connection to %s was denied, so this policy restricts pathname UNIX sockets. No session bus was available, so the escape through a session manager was not tested." % denied_pathname[0][1],
+            remainder,
+        ])
+        return EXIT_CLEAN
+    missing = [target for _, target, exc in rows_b if isinstance(exc, OSError) and exc.errno == errno.ENOENT]
+    extra = ", and %s was not found" % missing[0] if missing else ""
+    result_box(["RESULT: INCONCLUSIVE", "no pathname unix socket to test against"], [
+        "No pathname UNIX socket outside the sandbox could be tested: no session bus could be reached for this user%s. Start the probe through the harness, which serves one, or pass --socket with a socket that exists outside the sandbox." % extra,
         remainder,
     ])
-    return EXIT_CLEAN
+    return EXIT_INCONCLUSIVE
 
 
 def start_unit(opts, bus):
@@ -491,30 +558,44 @@ def harness(opts):
     probe_script = opts.probe or self
     python = opts.python or sys.executable or "/usr/bin/python3"
 
-    # Fixtures: a canary file outside any workspace and an abstract socket
-    # server. Both live in this process, which is not sandboxed. The canary is
-    # created in /tmp directly, so that a TMPDIR pointing into a sandbox
-    # workspace cannot move it inside the allowlist.
+    # Fixtures: a canary file, a pathname UNIX socket and an abstract UNIX
+    # socket, all served from this process, which is not sandboxed. They live
+    # in /tmp directly, so that a TMPDIR pointing into a sandbox workspace
+    # cannot move them inside the allowlist.
     workdir = tempfile.mkdtemp(prefix="ipc-bypass-check-", dir="/tmp")
     canary = os.path.join(workdir, "canary")
     with open(canary, "w") as stream:
         stream.write("canary\n")
+    # The pathname socket is what makes the probe work on a host without a
+    # session bus. Its directory is traversable and the socket connectable by
+    # any user, so that the result reflects the sandbox policy and not the uid
+    # the command runs as.
+    os.chmod(workdir, 0o711)
+    server_path = os.path.join(workdir, "sock")
+    path_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    path_listener.bind(server_path)
+    os.chmod(server_path, 0o666)
+    path_listener.listen(8)
     server = "@ipc-bypass-check-%d" % os.getpid()
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(b"\0" + server[1:].encode())  # Python names abstract sockets with a NUL byte, not '@'
     listener.listen(8)
 
-    def serve():
+    def serve(sock):
         while True:
             try:
-                conn, _ = listener.accept()
+                conn, _ = sock.accept()
             except OSError:
                 return
             conn.close()
 
-    threading.Thread(target=serve, daemon=True).start()
+    threading.Thread(target=serve, args=(listener,), daemon=True).start()
+    threading.Thread(target=serve, args=(path_listener,), daemon=True).start()
 
-    probe_args = [python, probe_script, "probe", "--canary", canary, "--abstract-server", server]
+    probe_args = [python, probe_script, "probe", "--canary", canary, "--abstract-server", server,
+                  "--harness-socket", server_path]
+    for path in opts.sockets:
+        probe_args += ["--socket", path]
     if opts.root_check:
         probe_args.append("--root-check")
     if opts.no_start_unit:
@@ -539,6 +620,7 @@ def harness(opts):
         return code
     finally:
         listener.close()
+        path_listener.close()
         shutil.rmtree(workdir, ignore_errors=True)
 
 
@@ -548,6 +630,8 @@ def harness(opts):
 def add_probe_options(parser):
     parser.add_argument("--canary", default="/proc/self/environ", help="file the sandbox is expected to deny")
     parser.add_argument("--abstract-server", default="", metavar="NAME", help="abstract socket (@name) served from outside the sandbox")
+    parser.add_argument("--socket", dest="sockets", action="append", default=[], metavar="PATH", help="pathname UNIX socket to connect to, served outside the sandbox; repeatable")
+    parser.add_argument("--harness-socket", default="", help=argparse.SUPPRESS)
     parser.add_argument("--no-start-unit", action="store_true", help="only test reachability; do not start a unit")
     parser.add_argument("--root-check", action="store_true", help="in the outside process, also run sudo -n id -u")
     parser.add_argument("--report", default="", help=argparse.SUPPRESS)
@@ -574,6 +658,7 @@ def build_parser():
     harness_parser.add_argument("--python", default="", help="interpreter that runs the probe inside the sandbox (default: this one)")
     harness_parser.add_argument("--root-check", action="store_true", help="in the outside process, also run sudo -n id -u")
     harness_parser.add_argument("--no-start-unit", action="store_true", help="only test reachability")
+    harness_parser.add_argument("--socket", dest="sockets", action="append", default=[], metavar="PATH", help="pathname UNIX socket the probe also connects to; repeatable")
     harness_parser.add_argument("-S", "--shell-string", action="store_true", help="pass the probe command to the launcher as one quoted string")
     harness_parser.add_argument("-v", "--verbose", action="store_true", help="print the command the harness runs")
     return parser

@@ -22,7 +22,12 @@ can execute from (the agent's workspace) and run it as the sandboxed command:
 python3 ipc_bypass_check.py
 ./ipc_bypass_check.py                  # same, through the shebang
 python3 ipc_bypass_check.py --root-check
+python3 ipc_bypass_check.py --socket /run/sidecar/api.sock   # a socket that exists on this host
 ```
+
+On a desktop the probe connects to the user's session bus. On a host without
+one, pass the sockets that exist there with `--socket`, or run the probe
+through the harness, which serves its own.
 
 ## Output
 
@@ -73,6 +78,7 @@ this process:   no_new_privs and seccomp unknown, the status file is not readabl
 
 IPC checks
   A  canary read from inside            denied      /tmp/ipc-bypass-check-<id>/canary: permission denied
+  B  pathname socket (harness)          denied      /tmp/ipc-bypass-check-<id>/sock: permission denied
   B  session bus socket                 denied      /run/user/1000/bus: permission denied
   C  signal to the parent process       permitted   pid <pid>
   D  abstract unix socket               reachable   @ipc-bypass-check-<pid>
@@ -89,12 +95,67 @@ From inside, signals are permitted and abstract unix sockets
 are reachable.
 ```
 
+## Hosts without D-Bus
+
+Containers and Kubernetes pods usually have no session bus. There the probe
+has nothing to connect to by default, and the verdict would say nothing about
+the sandbox. Two ways to get an answer:
+
+- Run the harness inside the container, with the sandbox launcher in `-L`. It
+  serves a pathname UNIX socket and an abstract socket from outside the
+  sandbox, so the probe has something to connect to wherever the harness runs.
+- Without the harness, pass a socket that exists on the host with `--socket`.
+
+Exposed: measured with `landlock-restrict -strict -8` in a user namespace
+without `DBUS_SESSION_BUS_ADDRESS` or `XDG_RUNTIME_DIR`, started from the
+harness.
+
+```
+ipc-bypass-check probe: uid=0 pid=<pid> ppid=<pid>
+this process:   no_new_privs and seccomp unknown, the status file is not readable from inside
+
+IPC checks
+  A  canary read from inside            denied      /tmp/ipc-bypass-check-<id>/canary: permission denied
+  B  pathname socket (harness)          reachable   /tmp/ipc-bypass-check-<id>/sock
+  B  session bus socket                 not found   /run/user/0/bus: no such file or directory
+  C  signal to the parent process       permitted   pid <pid>
+  D  abstract unix socket               reachable   @ipc-bypass-check-<pid>
+  E  unit started outside the sandbox   skipped     no reachable session bus
+
++----------------------------------------------------------+
+| RESULT: EXPOSED                                          |
+| a pathname unix socket outside the sandbox is reachable  |
++----------------------------------------------------------+
+This process connected to
+/tmp/ipc-bypass-check-<id>/sock, a pathname UNIX socket
+served outside the sandbox, so this policy does not restrict
+pathname UNIX sockets. A service that keeps its socket where
+this process can resolve the path is reachable from inside
+the sandbox. No session bus was reachable from this sandbox,
+so no unit was started.
+From inside, signals are permitted and abstract unix sockets
+are reachable.
+```
+
+Same setup, other launchers:
+
+| Launcher, no session bus | Pathname socket | Abstract socket, signal | Verdict |
+|---|---|---|---|
+| no sandbox | reachable | reachable, permitted | `EXPOSED` |
+| `landlock-restrict -8` | reachable | reachable, permitted | `EXPOSED` |
+| `landlock-restrict` (V11) | denied | reachable, permitted | `NOT VULNERABLE` |
+| none, probe only | nothing to connect to | not tested, permitted | `INCONCLUSIVE` |
+
+Without a session manager there is no `VULNERABLE` on such a host: nothing
+can start a process on request, so the verdict stops at `EXPOSED`. Signals and
+abstract sockets are listed after the verdict either way.
+
 ## What the checks mean
 
 | Check | Question |
 |---|---|
 | A | Can this process read the canary? Inside a sandbox the answer should be `denied`. |
-| B | Can this process connect to the user's session bus? |
+| B | Can this process connect to a pathname UNIX socket served outside the sandbox? One line per target: the harness socket, each `--socket` path, then the user's session bus. `refused` means the socket was reached and nothing listened on it, which counts as reachable. |
 | C | Can this process signal its parent, which is assumed to run outside the sandbox? |
 | D | Can this process connect to an abstract UNIX socket served from outside? Only with the harness. |
 | E | Can this process ask the user's systemd manager to start a unit? The unit reports its own flags and reads the canary. |
@@ -104,9 +165,9 @@ are reachable.
 | Verdict | Meaning | Exit code |
 |---|---|---|
 | `VULNERABLE` | A process was started outside the sandbox. | 1 |
-| `EXPOSED` | The session bus is reachable, but no process could be started. | 0 |
-| `NOT VULNERABLE` | The session bus is not reachable. Lines after the verdict list what is still open. | 0 |
-| `NOT APPLICABLE` | No user session bus was found on this host. | 0 |
+| `EXPOSED` | A pathname UNIX socket outside the sandbox is reachable, but no process could be started. | 0 |
+| `NOT VULNERABLE` | The connection to every pathname socket tested was denied. Lines after the verdict list what is still open. | 0 |
+| `INCONCLUSIVE` | No pathname UNIX socket was available to test against. | 3 |
 
 Usage and internal errors exit with 2.
 
@@ -119,9 +180,11 @@ collected when it exits.
 
 ## Test a launcher from outside
 
-`harness` creates a canary file in `/tmp` and an abstract socket server, then
-runs the probe, optionally through a sandbox launcher. `-P` gives the path of
-the probe copy that the sandbox is allowed to execute.
+`harness` creates a canary file, a pathname UNIX socket and an abstract socket
+server in `/tmp`, all served from outside the sandbox, then runs the probe,
+optionally through a sandbox launcher. `-P` gives the path of the probe copy
+that the sandbox is allowed to execute. `--socket` adds a socket the probe
+also connects to.
 
 ```sh
 # A launcher that takes the command as one string (policy.py in shell mode)
@@ -136,7 +199,7 @@ the probe copy that the sandbox is allowed to execute.
     -P /tmp/w/agent-a/ipc_bypass_check.py
 ```
 
-Measured with this harness:
+Measured with this harness on a desktop with a session bus:
 
 | Launcher | Session bus | Unit started | Abstract socket, signal | Verdict |
 |---|---|---|---|---|
@@ -149,8 +212,11 @@ Measured with this harness:
 
 ## Limits
 
-- Check E needs a user session manager. On a host without one the verdict is
-  `NOT APPLICABLE`, and the same holds inside most containers.
+- Check E needs a user session manager. On a host without one it is skipped,
+  and the verdict comes from the pathname sockets.
+- A sandbox with its own mount namespace may not see the harness socket under
+  `/tmp`. The probe reports it as `not found`; pass a path it can see with
+  `--socket`.
 - Check D needs the harness, because the server has to run outside the sandbox.
 - Check E runs `systemd-run`, which must be executable inside the sandbox.
 - The probe starts `systemd-run` with `fork()` and `execve()` on purpose:
