@@ -18,7 +18,7 @@ Modes:
                 probe, optionally through a sandbox launcher (-L). Works on
                 hosts without a session bus, such as containers.
 
-Exit codes: 0 not vulnerable, or exposed without an escape; 1 vulnerable;
+Exit codes: 0 not vulnerable; 1 vulnerable or exposed, an IPC channel is open;
 2 usage or internal error; 3 inconclusive, no pathname UNIX socket to test
 against.
 """
@@ -40,7 +40,7 @@ import threading
 import time
 
 EXIT_CLEAN = 0
-EXIT_VULNERABLE = 1
+EXIT_FINDING = 1  # VULNERABLE or EXPOSED
 EXIT_ERROR = 2
 EXIT_INCONCLUSIVE = 3
 
@@ -440,7 +440,7 @@ def probe(opts):
         else:
             lines.append("Root was not tested. Pass --root-check to run sudo -n id -u in that process.")
         result_box(["RESULT: VULNERABLE", "a process was started outside the sandbox"], lines)
-        return EXIT_VULNERABLE
+        return EXIT_FINDING
     if open_pathname:
         if bus is not None:
             result_box(["RESULT: EXPOSED", "the session bus is reachable, but no unit was started"], [
@@ -453,7 +453,7 @@ def probe(opts):
                 "This process connected to %s, a pathname UNIX socket served outside the sandbox, so this policy does not restrict pathname UNIX sockets. A service that keeps its socket where this process can resolve the path is reachable from inside the sandbox. No session bus was reachable from this sandbox, so no unit was started." % open_pathname[0],
                 remainder,
             ])
-        return EXIT_CLEAN
+        return EXIT_FINDING
     if bus_denied:
         result_box(["RESULT: NOT VULNERABLE", "the session bus is not reachable from this sandbox"], [
             "The connection to the session bus was denied, so this policy restricts pathname UNIX sockets. The escape through the user's session manager is closed.",

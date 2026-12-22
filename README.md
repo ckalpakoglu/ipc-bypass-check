@@ -147,8 +147,9 @@ Same setup, other launchers:
 | none, probe only | nothing to connect to | not tested, permitted | `INCONCLUSIVE` |
 
 Without a session manager there is no `VULNERABLE` on such a host: nothing
-can start a process on request, so the verdict stops at `EXPOSED`. Signals and
-abstract sockets are listed after the verdict either way.
+can start a process on request, so the verdict stops at `EXPOSED`, which exits
+with 1 like `VULNERABLE`. Signals and abstract sockets are listed after the
+verdict either way.
 
 ## What the checks mean
 
@@ -165,7 +166,7 @@ abstract sockets are listed after the verdict either way.
 | Verdict | Meaning | Exit code |
 |---|---|---|
 | `VULNERABLE` | A process was started outside the sandbox. | 1 |
-| `EXPOSED` | A pathname UNIX socket outside the sandbox is reachable, but no process could be started. | 0 |
+| `EXPOSED` | A pathname UNIX socket outside the sandbox is reachable, but no process could be started. | 1 |
 | `NOT VULNERABLE` | The connection to every pathname socket tested was denied. Lines after the verdict list what is still open. | 0 |
 | `INCONCLUSIVE` | No pathname UNIX socket was available to test against. | 3 |
 
@@ -224,3 +225,7 @@ Measured with this harness on a desktop with a session bus:
   sandbox filters often block.
 - Becoming root from the outside process depends on the host's sudoers, not on
   the sandbox.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
